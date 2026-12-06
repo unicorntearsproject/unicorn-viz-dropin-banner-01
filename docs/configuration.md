@@ -2,7 +2,7 @@
 
 Owner: Drop-in Maintainers
 Status: active
-Last updated: 2026-09-17
+Last updated: 2026-12-05
 
 ## Purpose
 
@@ -27,8 +27,11 @@ alpha = 0.88
   one line is shown at a time. Lines longer than `max_line_chars` are
   word-wrapped to fit at load time, same as while typing.
 - `max_line_chars` (int): hard character cap per line, enforced live while
-  typing in the config modal's editor.
-- `font_px` (int): font size in pixels.
+  typing in the config modal's editor.  Lowering it in the modal rewraps
+  over-long lines; raising it again restores the text as you last typed it
+  (line breaks included), also after a restart.
+- `font_px` (int): font size in pixels.  A line too wide for the window is
+  drawn in a smaller size so it fits, rather than cut off at the edge.
 - `beat_color_enabled` (bool): enable beat-reactive text color cycling.
 - `alpha` (float): strip opacity.
 

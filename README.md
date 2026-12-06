@@ -1,6 +1,6 @@
 # banner-01 — Bottom Marquee Banner
 
-**Version 0.14.0**
+**Version 0.14.1**
 
 
 A subsystem drop-in for unicorn-viz that renders a full-width bottom banner with
@@ -81,6 +81,7 @@ State is persisted to the app's shared runtime state file (`banner` key in
 
 ## Changelog
 
+- **0.14.1** — The banner is two cached layers (strip + the line in white) with fade and beat color applied as the GL tint: 4 rasters in 600 frames instead of 307 (beat color on), and the config modal re-rasters only when something it shows changes (its sprite box is redrawn alone) — 27.8 → 0.6 ms median per frame with it open.  A fading line now dims over the strip instead of showing the scene through its letters.  Lines wider than the window are drawn smaller to fit instead of being cut off.  Lowering then raising the max line length restores the text (and its line breaks) instead of leaving it rewrapped.
 - **0.14.0** — Drip animation and beat color join the core config editor's Performance tab as toggles (same state as Alt+D / Alt+B, persisted with the banner's runtime state).
 - **0.13.1** — Fixed the config modal's own layout, broken by 0.13.0's
   fixed pixel-offset text placement: at a larger `font_px` (the Up/Down

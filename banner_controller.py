@@ -22,7 +22,7 @@ wrapping a too-long row.
 """
 from __future__ import annotations
 
-__version__ = '0.14.0'
+__version__ = '0.14.1'
 
 import logging
 import math
@@ -67,13 +67,17 @@ _DEFAULT_MAX_LINE_CHARS = 100
 _MIN_LINE_CHARS = 20
 _MAX_LINE_CHARS = 200
 
-# Quantization for the render cache in render_overlay(): the fade fraction
-# and beat-driven text color are continuous every frame, so a raw equality
-# check would never hit. Collapsing them into coarse, visually-imperceptible
-# buckets means a held or slowly-fading line reuses one rasterized banner
-# across many frames instead of rebuilding on every one.
-_FADE_QUANT_STEPS = 48
-_COLOR_QUANT_STEP = 8
+# The banner is two cached layers (see render_overlay()): the background
+# strip, and the active line rasterized once in white.  Fade and beat color
+# are applied per frame as the text layer's GL tint, so neither re-rasters.
+# The smallest size a line too wide for the window is shrunk to:
+_MIN_FIT_FONT_PX = 8
+# The config-modal sprite box (see _draw_config_sprite()): the only part of
+# the modal that animates every frame, so it alone is redrawn per frame.
+_SPRITE_SIZE = 64
+_SPRITE_TOP = 10
+_SPRITE_RIGHT_MARGIN = 16
+_MODAL_BG = (9, 12, 24, 240)
 
 # Flat prose, reflowed to the active max_line_chars by _wrap_to_chars() --
 # see _build_default_text() -- rather than hardcoded with line breaks, so a
@@ -199,12 +203,23 @@ class BannerController:
         self._cursor: int = len(self._text)
         self._sel_start: int | None = None
 
-        # Rasterized-banner cache -- see render_overlay(). None whenever the
-        # drip animation is on (it changes every frame by design, so there's
-        # nothing to cache); otherwise the key the current GL texture's
-        # content was built from, so an unchanged frame skips both the PIL
-        # rasterize and the texture upload entirely.
+        # Text-layer cache -- see _render_banner(). None whenever the drip
+        # animation is on (it changes every frame by design, so there's
+        # nothing to cache); otherwise the key the text texture's content was
+        # built from, so an unchanged frame skips both the PIL rasterize and
+        # the texture upload entirely.  The strip and the modal keep their
+        # own keys alongside.
         self._banner_cache_key: tuple | None = None
+        self._banner_bg_key: tuple | None = None
+        self._modal_cache_key: tuple | None = None
+        self._modal_base: Image.Image | None = None
+        self._fonts: dict[int, Any] = {}
+
+        # Max-line reflow is undoable: the text as the operator last set it,
+        # and what the last limit change reflowed it into (see
+        # _set_max_line_chars()).
+        self._source_text: str | None = None
+        self._reflowed_text: str | None = None
 
         self._font = self._load_font(self._font_px)
         self._banner_height = self._compute_banner_height()
@@ -240,6 +255,7 @@ void main() {
         )
 
         self._banner_tex: moderngl.Texture | None = None
+        self._text_tex: moderngl.Texture | None = None
         self._banner_size = (0, 0)
         self._modal_tex: moderngl.Texture | None = None
         self._modal_size = (0, 0)
@@ -551,6 +567,12 @@ void main() {
         )
         self._font = self._load_font(self._font_px)
         self._banner_height = self._compute_banner_height()
+        # Optional (0.14.1+): the pre-reflow text, trusted only while it still
+        # reflows to the saved text at the saved limit.
+        source = raw.get('source_text')
+        if isinstance(source, str) and self._enforce_line_cap(source) == self._text:
+            self._source_text = source
+            self._reflowed_text = self._text
 
     def _wrap_to_chars(self, text: str, width: int) -> list[str]:
         """Word-wrap ``text`` to ``width`` characters per line (character
@@ -607,6 +629,8 @@ void main() {
             'drip_enabled': bool(self._drip_enabled),
             'alpha': float(self._alpha),
         }
+        if self._source_text is not None and self._text == self._reflowed_text:
+            payload['source_text'] = str(self._source_text)
         self._vj_api.set_runtime_state('banner', payload)
 
     def _restore_runtime_state(self) -> None:
@@ -627,7 +651,15 @@ void main() {
         self._max_line_chars = value
         # A lowered cap can leave existing lines over the new limit --
         # reflow now rather than let it linger until the next edit/reload.
-        self._text = self._enforce_line_cap(self._text)
+        # Reflow from the text as the operator last set it, not from the
+        # previous reflow, so raising the limit again restores their lines.
+        if self._source_text is None or self._text != self._reflowed_text:
+            self._source_text = self._text
+        self._text = self._enforce_line_cap(self._source_text)
+        self._reflowed_text = self._text
+        self._cursor = min(self._cursor, len(self._text))
+        if self._sel_start is not None:
+            self._sel_start = min(self._sel_start, len(self._text))
 
     # ── Key handler ──────────────────────────────────────────────────────────
 
@@ -851,12 +883,6 @@ void main() {
             255,
         )
 
-    def _quantized_fade(self, fade: float) -> int:
-        return round(max(0.0, min(1.0, fade)) * _FADE_QUANT_STEPS)
-
-    def _quantized_color(self, color: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
-        return tuple(v - (v % _COLOR_QUANT_STEP) for v in color)
-
     # ── GL texture helpers ────────────────────────────────────────────────────
 
     def _ensure_texture(self, tex: moderngl.Texture | None, size: tuple[int, int]) -> moderngl.Texture:
@@ -907,8 +933,9 @@ void main() {
         text: str,
         color: tuple[int, int, int, int],
         alpha: float,
+        font: Any = None,
     ) -> float:
-        """Draw ``text``, character-by-character with a bass/beat-driven
+        """Draw ``text`` (in ``font``, default the banner font), character-by-character with a bass/beat-driven
         vertical wave -- a "drippy" bob-and-sag -- when ``self._drip_enabled``,
         or as one static string otherwise (also cheaper: one draw call
         instead of one per character, and it makes the banner cacheable
@@ -918,12 +945,13 @@ void main() {
         """
         if alpha <= 0.0 or not text:
             return 0.0
+        font = font or self._font
         a = max(0, min(255, int(color[3] * alpha)))
         col = (color[0], color[1], color[2], a)
 
         if not self._drip_enabled:
-            draw.text((x, y), text, font=self._font, fill=col)
-            return draw.textlength(text, font=self._font)
+            draw.text((x, y), text, font=font, fill=col)
+            return draw.textlength(text, font=font)
 
         # Base wobble is always faintly alive; bass widens the wave, beat
         # adds an extra downward sag per character -- the "drip".
@@ -932,14 +960,15 @@ void main() {
 
         cx = x
         for i, ch in enumerate(text):
-            cw = draw.textlength(ch, font=self._font)
+            cw = draw.textlength(ch, font=font)
             wave = math.sin(self._drip_phase + i * 0.55) * wave_amp
             sag = sag_amp * (0.5 + 0.5 * math.sin(self._drip_phase * 0.31 + i * 0.9))
-            draw.text((cx, y + wave + sag), ch, font=self._font, fill=col)
+            draw.text((cx, y + wave + sag), ch, font=font, fill=col)
             cx += cw
         return cx - x
 
     def _build_banner_image(self, width: int) -> Image.Image:
+        """The banner's background strip (no text), ``width`` x banner height."""
         h = self._banner_height
         img  = Image.new('RGBA', (width, h), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
@@ -947,19 +976,57 @@ void main() {
         bg_alpha = int(255 * self._alpha)
         draw.rectangle((0, 0, width, h), fill=(8, 10, 18, bg_alpha))
         draw.rectangle((0, 0, width, 2), fill=(70, 170, 255, min(255, bg_alpha + 20)))
+        return img
 
-        line, fade = self._current_line_fade()
-        if line and fade > 0.0:
-            color = self._current_text_color()
-            text_w = draw.textlength(line, font=self._font)
-            x = max(float(self._pad_x), (width - text_w) / 2.0)
-            y = float(self._pad_y - 1)
-            self._draw_drippy_text(draw, x, y, line, color, fade)
+    def _font_at(self, size: int) -> Any:
+        """The banner font at ``size`` px, loaded once per size."""
+        if size == self._font_px:
+            return self._font
+        font = self._fonts.get(size)
+        if font is None:
+            font = self._fonts[size] = self._load_font(size)
+        return font
+
+    def _fit_font(self, draw: 'ImageDraw.ImageDraw', line: str, avail_w: float) -> Any:
+        """The banner font, stepped down until ``line`` fits ``avail_w`` px
+        (floor ``_MIN_FIT_FONT_PX``); the configured size when it already fits."""
+        size = self._font_px
+        font = self._font
+        width = draw.textlength(line, font=font)
+        while width > avail_w and size > _MIN_FIT_FONT_PX:
+            size = max(_MIN_FIT_FONT_PX, min(size - 1, int(size * avail_w / width)))
+            font = self._font_at(size)
+            width = draw.textlength(line, font=font)
+        return font
+
+    def _build_banner_text_image(self, width: int, line: str) -> Image.Image:
+        """The active line in white on transparent, ``width`` x banner height.
+
+        Color and fade are applied at draw time as the GL tint.  A line wider
+        than the strip (less side padding) is drawn in a smaller font,
+        centered on the configured size's text band, instead of running off
+        the right edge.
+        """
+        h = self._banner_height
+        img = Image.new('RGBA', (width, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        avail_w = float(max(1, width - 2 * self._pad_x))
+        font = self._fit_font(draw, line, avail_w)
+        y = float(self._pad_y - 1)
+        if font is not self._font:
+            base = draw.textbbox((0, 0), 'Ag', font=self._font)
+            small = draw.textbbox((0, 0), 'Ag', font=font)
+            y += ((base[1] + base[3]) - (small[1] + small[3])) / 2.0
+        text_w = draw.textlength(line, font=font)
+        x = max(float(self._pad_x), (width - text_w) / 2.0)
+        self._draw_drippy_text(draw, x, y, line, (255, 255, 255, 255), 1.0, font=font)
         return img
 
     # ── Config modal rendering ─────────────────────────────────────────────────
 
-    def _build_modal_image(self, width: int) -> tuple[Image.Image, int, int]:
+    def _build_modal_image(self, width: int, sprite: bool = True) -> tuple[Image.Image, int, int]:
+        """The config modal panel; ``sprite=False`` leaves the animated
+        sprite box empty (render_overlay() redraws just that box per frame)."""
         panel_w = min(width - 40, 1260)
         title_font = self._load_font(max(18, self._font_px - 4))
         body_font  = self._load_font(max(14, self._font_px - 9))
@@ -995,7 +1062,8 @@ void main() {
             out of sync with each other."""
             if not dry_run:
                 draw.text((14, 10), title_text, font=title_font, fill=(170, 220, 255, 255))
-                self._draw_config_sprite(draw, panel_w)
+                if sprite:
+                    self._draw_config_sprite(draw, panel_w)
             title_w = draw.textlength(title_text, font=title_font)
             stats_x = 14 + title_w + 24
             stats_max_w = panel_w - stats_x - 96  # stay clear of the sprite (80px + margin)
@@ -1022,7 +1090,7 @@ void main() {
         textarea_h = max(110, mono_line_h * 4 + 24)
         panel_h = content_y + textarea_h + 14
 
-        panel = Image.new('RGBA', (panel_w, panel_h), (9, 12, 24, 240))
+        panel = Image.new('RGBA', (panel_w, panel_h), _MODAL_BG)
         draw  = ImageDraw.Draw(panel)
         draw.rectangle((0, 0, panel_w - 1, panel_h - 1), outline=(72, 186, 255, 255), width=2)
         _layout(draw, dry_run=False)
@@ -1039,10 +1107,18 @@ void main() {
 
         return panel, panel_w, panel_h
 
-    def _draw_config_sprite(self, draw: 'ImageDraw.ImageDraw', panel_w: int) -> None:
-        sprite_size = 64
-        x0 = panel_w - sprite_size - 16
-        y0 = 10
+    def _sprite_origin(self, panel_w: int) -> tuple[int, int]:
+        """Top-left of the modal's sprite box in panel pixels."""
+        return panel_w - _SPRITE_SIZE - _SPRITE_RIGHT_MARGIN, _SPRITE_TOP
+
+    def _draw_config_sprite(
+        self, draw: 'ImageDraw.ImageDraw', panel_w: int,
+        origin: tuple[int, int] | None = None,
+    ) -> None:
+        """Draw the animated sprite box at ``origin`` (default: its place in
+        a ``panel_w``-wide modal)."""
+        sprite_size = _SPRITE_SIZE
+        x0, y0 = origin if origin is not None else self._sprite_origin(panel_w)
         x1 = x0 + sprite_size
         y1 = y0 + sprite_size
 
@@ -1310,42 +1386,72 @@ void main() {
         self._ctx.viewport = viewport
 
         if self._enabled:
-            size = (canvas_w, self._banner_height)
-            # None (never a cache hit) while drip is on -- the wave/sag
-            # animation changes every frame by design, so there is nothing
-            # to reuse. Otherwise, quantized fade/color so a held or
-            # slowly-fading line collapses many frames onto one cache key.
-            cache_key = None
-            if not self._drip_enabled:
-                line, fade = self._current_line_fade()
-                cache_key = (
-                    size, line, self._quantized_fade(fade),
-                    self._quantized_color(self._current_text_color()),
-                    round(self._alpha, 3),
-                )
-            stale = (
-                self._banner_tex is None
-                or self._banner_tex.size != size
-                or cache_key is None
-                or cache_key != self._banner_cache_key
-            )
-            if stale:
-                banner = self._build_banner_image(canvas_w)
-                arr = np.asarray(banner, dtype=np.uint8)
-                self._banner_tex = self._ensure_texture(self._banner_tex, size)
-                self._banner_tex.write(arr.tobytes())
-                self._banner_cache_key = cache_key
-            y = int(canvas_h - self._banner_height)
-            self._draw_texture(self._banner_tex, 0.0, float(y), float(canvas_w), float(self._banner_height), canvas_w, canvas_h)
+            self._render_banner(canvas_w, canvas_h)
 
         if self._show_config:
-            modal, mw, mh = self._build_modal_image(canvas_w)
-            arr2 = np.asarray(modal, dtype=np.uint8)
-            self._modal_tex = self._ensure_texture(self._modal_tex, (arr2.shape[1], arr2.shape[0]))
-            self._modal_tex.write(arr2.tobytes())
-            x = float((canvas_w - mw) // 2)
-            y = float(canvas_h - self._banner_height - mh - 10)
-            self._draw_texture(self._modal_tex, x, y, float(mw), float(mh), canvas_w, canvas_h)
+            self._render_modal(canvas_w, canvas_h)
+
+    def _render_banner(self, canvas_w: int, canvas_h: int) -> None:
+        """Draw the strip and the active line from cached layers.
+
+        The background re-rasters only on a size/alpha change; the text layer
+        only when the line, size or font changes -- or every frame while drip
+        is on (its wave/sag moves every frame by design).  Fade and beat color
+        ride the tint uniform, so they never re-raster.
+        """
+        size = (canvas_w, self._banner_height)
+        bg_key = (size, round(self._alpha, 3))
+        if self._banner_tex is None or bg_key != self._banner_bg_key:
+            arr = np.asarray(self._build_banner_image(canvas_w), dtype=np.uint8)
+            self._banner_tex = self._ensure_texture(self._banner_tex, size)
+            self._banner_tex.write(arr.tobytes())
+            self._banner_bg_key = bg_key
+        y = float(canvas_h - self._banner_height)
+        self._draw_texture(self._banner_tex, 0.0, y, float(canvas_w), float(self._banner_height), canvas_w, canvas_h)
+
+        line, fade = self._current_line_fade()
+        if not line or fade <= 0.0:
+            return
+        text_key = None if self._drip_enabled else (size, line, self._font_px)
+        if self._text_tex is None or text_key is None or text_key != self._banner_cache_key:
+            arr = np.asarray(self._build_banner_text_image(canvas_w, line), dtype=np.uint8)
+            self._text_tex = self._ensure_texture(self._text_tex, size)
+            self._text_tex.write(arr.tobytes())
+            self._banner_cache_key = text_key
+        r, g, b, a = self._current_text_color()
+        tint = (r / 255.0, g / 255.0, b / 255.0, (a / 255.0) * fade)
+        self._draw_texture(self._text_tex, 0.0, y, float(canvas_w), float(self._banner_height), canvas_w, canvas_h, tint)
+
+    def _render_modal(self, canvas_w: int, canvas_h: int) -> None:
+        """Draw the config modal: the panel re-rasters only when something it
+        shows changes; the animated sprite box is redrawn into it each frame."""
+        editing = self._edit_mode
+        key = (
+            canvas_w, self._enabled, self._max_line_chars, self._font_px,
+            self._beat_color_enabled, self._drip_enabled, editing, self._text,
+            self._cursor, self._sel_start,
+            editing and self._cap_flash_t > 0.0,
+            editing and int(self._color_phase * 2.0) % 2 == 0,   # cursor blink
+        )
+        if self._modal_tex is None or self._modal_base is None or key != self._modal_cache_key:
+            base, mw, mh = self._build_modal_image(canvas_w, sprite=False)
+            self._modal_tex = self._ensure_texture(self._modal_tex, (mw, mh))
+            self._modal_tex.write(np.asarray(base, dtype=np.uint8).tobytes())
+            self._modal_base = base
+            self._modal_size = (mw, mh)
+            self._modal_cache_key = key
+        mw, mh = self._modal_size
+        sx, sy = self._sprite_origin(mw)
+        box = (sx, sy, sx + _SPRITE_SIZE + 1, sy + _SPRITE_SIZE + 1)
+        sprite = self._modal_base.crop(box)
+        self._draw_config_sprite(ImageDraw.Draw(sprite), mw, origin=(0, 0))
+        self._modal_tex.write(
+            np.asarray(sprite, dtype=np.uint8).tobytes(),
+            viewport=(sx, sy, sprite.width, sprite.height),
+        )
+        x = float((canvas_w - mw) // 2)
+        y = float(canvas_h - self._banner_height - mh - 10)
+        self._draw_texture(self._modal_tex, x, y, float(mw), float(mh), canvas_w, canvas_h)
 
     def shutdown(self) -> None:
         # Drop the Control Room panel first (operator_panels.py "Lifecycle").
@@ -1356,7 +1462,7 @@ void main() {
             except Exception:
                 pass
         self._exit_edit_mode()
-        for tex in (self._banner_tex, self._modal_tex, self._white_tex):
+        for tex in (self._banner_tex, self._text_tex, self._modal_tex, self._white_tex):
             if tex is not None:
                 tex.release()
         if self._quad_vao is not None:
