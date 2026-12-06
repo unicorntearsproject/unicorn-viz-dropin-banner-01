@@ -22,7 +22,7 @@ wrapping a too-long row.
 """
 from __future__ import annotations
 
-__version__ = '0.14.1'
+__version__ = '0.14.2'
 
 import logging
 import math
@@ -549,21 +549,31 @@ void main() {
     def _apply_state_payload(self, raw: Any) -> None:
         if not isinstance(raw, dict):
             return
+
+        def _num(key: str, current: Any, cast: Any) -> Any:
+            # A hand-edited or corrupt saved value keeps the configured one
+            # instead of failing the whole drop-in load (audit P3-3).
+            try:
+                return cast(raw.get(key, current) or current)
+            except (TypeError, ValueError):
+                log.warning('banner-01: ignoring non-numeric saved %s', key)
+                return current
+
         self._max_line_chars = max(
             _MIN_LINE_CHARS,
-            min(_MAX_LINE_CHARS, int(raw.get('max_line_chars', self._max_line_chars) or self._max_line_chars)),
+            min(_MAX_LINE_CHARS, _num('max_line_chars', self._max_line_chars, int)),
         )
         text = str(raw.get('text', self._text) or self._text).strip()
         if text:
             self._text = text
         self._text = self._enforce_line_cap(self._text)
         self._enabled = bool(raw.get('enabled', self._enabled))
-        self._font_px = max(16, min(56, int(raw.get('font_px', self._font_px) or self._font_px)))
+        self._font_px = max(16, min(56, _num('font_px', self._font_px, int)))
         self._beat_color_enabled = bool(raw.get('beat_color_enabled', self._beat_color_enabled))
         self._drip_enabled = bool(raw.get('drip_enabled', self._drip_enabled))
         self._alpha = max(
             0.35,
-            min(1.0, float(raw.get('alpha', self._alpha) or self._alpha)),
+            min(1.0, _num('alpha', self._alpha, float)),
         )
         self._font = self._load_font(self._font_px)
         self._banner_height = self._compute_banner_height()
